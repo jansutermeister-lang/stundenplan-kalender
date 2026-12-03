@@ -37,6 +37,7 @@ PASSWORT = env("UNTIS_PASSWORT")
 AUSGABE = env("AUSGABE", "public/stundenplan.ics")
 TAGE_ZURUECK = int(env("TAGE_ZURUECK", "7"))
 TAGE_VOR = int(env("TAGE_VOR", "28"))
+KALENDERNAME = env("KALENDERNAME", "Stundenplan")
 
 URL = f"https://{SERVER}/WebUntis/jsonrpc.do?school={urllib.parse.quote(SCHULE)}"
 opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(CookieJar()))
@@ -97,7 +98,7 @@ def main():
     zeilen = [
         "BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//stundenplan-kalender//DE",
         "CALSCALE:GREGORIAN", "METHOD:PUBLISH",
-        "X-WR-CALNAME:Stundenplan", "X-WR-TIMEZONE:Europe/Berlin",
+        f"X-WR-CALNAME:{KALENDERNAME}", "X-WR-TIMEZONE:Europe/Berlin",
         "REFRESH-INTERVAL;VALUE=DURATION:PT30M", "X-PUBLISHED-TTL:PT30M",
     ]
     for s in sorted(stunden, key=lambda x: (x["date"], x["startTime"])):
