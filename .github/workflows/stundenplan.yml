@@ -1,0 +1,42 @@
+name: Stundenplan aktualisieren
+
+on:
+  schedule:
+    # alle 30 Minuten zwischen 5 und 21 Uhr (UTC), Montag bis Freitag; Sonntagabend für den Montag
+    - cron: "*/30 4-20 * * 1-5"
+    - cron: "0 16,19 * * 0"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  bauen:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Stundenplan holen
+        env:
+          UNTIS_SERVER: fts.webuntis.com
+          UNTIS_SCHULE: fts
+          UNTIS_BENUTZER: ${{ secrets.UNTIS_BENUTZER }}
+          UNTIS_PASSWORT: ${{ secrets.UNTIS_PASSWORT }}
+          AUSGABE: public/${{ secrets.GEHEIMER_ORDNER }}/stundenplan.ics
+        run: python untis_to_ics.py
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: public
+          retention-days: 1
+      - uses: actions/deploy-pages@v4
