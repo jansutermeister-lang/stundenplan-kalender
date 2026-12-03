@@ -43,14 +43,84 @@ URL = f"https://{SERVER}/WebUntis/jsonrpc.do?school={urllib.parse.quote(SCHULE)}
 opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(CookieJar()))
 
 
+class RpcFehler(Exception):
+    pass
+
+
 def rpc(methode, params):
     body = json.dumps({"id": "1", "method": methode, "params": params, "jsonrpc": "2.0"}).encode()
     req = urllib.request.Request(URL, data=body, headers={"Content-Type": "application/json"})
     with opener.open(req, timeout=30) as r:
         antwort = json.load(r)
     if "error" in antwort:
-        sys.exit(f"WebUntis-Fehler bei {methode}: {antwort['error']}")
+        raise RpcFehler(f"WebUntis-Fehler bei {methode}: {antwort['error']}")
     return antwort["result"]
+
+
+def rest(pfad, token=None, params=None):
+    url = f"https://{SERVER}/WebUntis/{pfad}"
+    if params:
+        url += "?" + urllib.parse.urlencode(params)
+    headers = {"Accept": "application/json"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    with opener.open(urllib.request.Request(url, headers=headers), timeout=30) as r:
+        roh = r.read().decode()
+    try:
+        return json.loads(roh)
+    except ValueError:
+        return roh.strip().strip('"')
+
+
+def schueler_von_eltern():
+    """Eltern-Account (personType 12): Kind über die REST-Schnittstelle der App finden."""
+    token = rest("api/token/new")
+    daten = rest("api/rest/view/v1/app/data", token=token)
+    kinder = (daten.get("user") or {}).get("students") or []
+    if not kinder:
+        sys.exit("Eltern-Account, aber kein Kind gefunden")
+    wunsch = os.environ.get("SCHUELER", "").lower()
+    for k in kinder:
+        if wunsch and wunsch in json.dumps(k, ensure_ascii=False).lower():
+            return k["id"]
+    print(f"{len(kinder)} Kind(er) im Account, nehme das erste")
+    return kinder[0]["id"]
+
+
+def wochen_daten(element_id, element_typ, von, bis):
+    """Fallback: Stundenplan wochenweise über die Web-Ansicht holen und ins getTimetable-Format bringen."""
+    stunden = []
+    tag = von - dt.timedelta(days=von.weekday())
+    while tag <= bis:
+        d = rest("api/public/timetable/weekly/data", params={
+            "elementType": element_typ, "elementId": element_id,
+            "date": tag.isoformat(), "formatId": 1})
+        daten = d["data"]["result"]["data"]
+        elemente = {(e["type"], e["id"]): e for e in daten.get("elements", [])}
+        for p in daten.get("elementPeriods", {}).get(str(element_id), []):
+            eintrag = {"id": p.get("lessonId"), "date": p["date"], "startTime": p["startTime"],
+                       "endTime": p["endTime"], "su": [], "ro": [], "te": []}
+            for ref in p.get("elements", []):
+                e = elemente.get((ref["type"], ref["id"]), {})
+                name = e.get("name") or e.get("displayname", "")
+                if ref["type"] == 3:
+                    eintrag["su"].append({"name": name, "longname": e.get("longName", name)})
+                elif ref["type"] == 4:
+                    eintrag["ro"].append({"name": name})
+                elif ref["type"] == 2:
+                    eintrag["te"].append({"name": name})
+            zustand = p.get("cellState", "")
+            if zustand == "CANCEL":
+                eintrag["code"] = "cancelled"
+            elif zustand in ("SUBSTITUTION", "ROOMSUBSTITUTION", "ADDITIONAL", "SHIFT"):
+                eintrag["code"] = "irregular"
+            for quelle, ziel in (("substText", "substText"), ("periodText", "info"), ("lessonText", "lstext")):
+                if p.get(quelle):
+                    eintrag[ziel] = p[quelle]
+            stunden.append(eintrag)
+        tag += dt.timedelta(days=7)
+    eindeutig = {(s["id"], s["date"], s["startTime"]): s for s in stunden}
+    return [s for s in eindeutig.values() if untis_datum(von) <= s["date"] <= untis_datum(bis)]
 
 
 def untis_datum(d):
@@ -75,23 +145,34 @@ def namen(liste, feld="name"):
 
 
 def main():
-    auth = rpc("authenticate", {"user": BENUTZER, "password": PASSWORT, "client": "stundenplan-kalender"})
+    try:
+        auth = rpc("authenticate", {"user": BENUTZER, "password": PASSWORT, "client": "stundenplan-kalender"})
+    except RpcFehler as f:
+        sys.exit(str(f))
     person_id, person_typ = auth["personId"], auth["personType"]
+    if person_typ == 12:
+        person_id, person_typ = schueler_von_eltern(), 5
 
     heute = dt.date.today()
-    stunden = rpc("getTimetable", {"options": {
-        "element": {"id": person_id, "type": person_typ},
-        "startDate": untis_datum(heute - dt.timedelta(days=TAGE_ZURUECK)),
-        "endDate": untis_datum(heute + dt.timedelta(days=TAGE_VOR)),
-        "showInfo": True, "showSubstText": True, "showLsText": True,
-        "subjectFields": ["name", "longname"],
-        "roomFields": ["name"],
-        "teacherFields": ["name"],
-        "klasseFields": ["name"],
-    }})
+    von = heute - dt.timedelta(days=TAGE_ZURUECK)
+    bis = heute + dt.timedelta(days=TAGE_VOR)
+    try:
+        stunden = rpc("getTimetable", {"options": {
+            "element": {"id": person_id, "type": person_typ},
+            "startDate": untis_datum(von),
+            "endDate": untis_datum(bis),
+            "showInfo": True, "showSubstText": True, "showLsText": True,
+            "subjectFields": ["name", "longname"],
+            "roomFields": ["name"],
+            "teacherFields": ["name"],
+            "klasseFields": ["name"],
+        }})
+    except RpcFehler as f:
+        print(f"{f} - versuche Web-Ansicht")
+        stunden = wochen_daten(person_id, person_typ, von, bis)
     try:
         rpc("logout", {})
-    except SystemExit:
+    except Exception:
         pass
 
     jetzt = ics_zeit(dt.datetime.now(dt.timezone.utc))
