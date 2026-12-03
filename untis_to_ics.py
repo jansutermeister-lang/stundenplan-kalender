@@ -236,7 +236,7 @@ def vevent(s, jetzt):
     code = s.get("code", "")
     titel, farbe = fach, None
     if s.get("pruefung"):
-        titel, farbe = f"📝 KLASSENARBEIT: {fach}", "gold"
+        titel, farbe = f"🚨📝 KLASSENARBEIT: {fach}", "gold"
     elif code == "cancelled":
         titel, farbe = f"❌ ENTFÄLLT: {fach}", "red"
     elif code == "irregular" or s.get("substText"):
