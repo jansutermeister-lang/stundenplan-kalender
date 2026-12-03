@@ -8,7 +8,7 @@ Braucht diese Umgebungsvariablen (bei GitHub als Secrets):
 Optional:
   AUSGABE         Pfad der .ics-Datei (Standard: public/stundenplan.ics)
   TAGE_ZURUECK    wie viele Tage rückwärts (Standard 7)
-  TAGE_VOR        wie viele Tage voraus (Standard 28)
+  TAGE_VOR        wie viele Tage voraus (Standard 90)
 """
 import datetime as dt
 import hashlib
@@ -36,7 +36,7 @@ BENUTZER = env("UNTIS_BENUTZER")
 PASSWORT = env("UNTIS_PASSWORT")
 AUSGABE = env("AUSGABE", "public/stundenplan.ics")
 TAGE_ZURUECK = int(env("TAGE_ZURUECK", "7"))
-TAGE_VOR = int(env("TAGE_VOR", "28"))
+TAGE_VOR = int(env("TAGE_VOR", "90"))
 KALENDERNAME = env("KALENDERNAME", "Stundenplan")
 
 URL = f"https://{SERVER}/WebUntis/jsonrpc.do?school={urllib.parse.quote(SCHULE)}"
@@ -123,6 +123,78 @@ def wochen_daten(element_id, element_typ, von, bis):
     return [s for s in eindeutig.values() if untis_datum(von) <= s["date"] <= untis_datum(bis)]
 
 
+def rest_stundenplan(token, typ, person_id, von, bis):
+    """Neuer WebUntis-Stundenplan (REST): enthält Klassenarbeiten (EXAM), Ausfälle, Vertretungen, Events."""
+    ergebnis = []
+    for art in ("MY_TIMETABLE", "STANDARD"):
+        try:
+            d = rest("api/rest/view/v1/timetable/entries", token=token, params={
+                "start": von.isoformat(), "end": bis.isoformat(), "format": 4,
+                "resourceType": typ, "resources": person_id, "timetableType": art})
+            tage = d["days"]
+            break
+        except Exception as f:
+            print(f"REST-Stundenplan ({art}) nicht abrufbar: {f}")
+            tage = None
+    if tage is None:
+        return None
+    for tag in tage:
+        for g in tag.get("gridEntries") or []:
+            def feld(pos, typ_name):
+                werte = []
+                for e in g.get(pos) or []:
+                    c = (e or {}).get("current") or {}
+                    if c.get("type") == typ_name and c.get("status") != "REMOVED":
+                        werte.append({"name": c.get("shortName") or "", "longname": c.get("longName") or c.get("shortName") or ""})
+                return werte
+            alle_pos = [f"position{i}" for i in range(1, 8)]
+            su, ro, te = [], [], []
+            for pos in alle_pos:
+                su += feld(pos, "SUBJECT"); ro += feld(pos, "ROOM"); te += feld(pos, "TEACHER")
+            if not su:
+                for pos in alle_pos:
+                    for e in g.get(pos) or []:
+                        c = (e or {}).get("current") or {}
+                        if c.get("type") not in ("ROOM", "TEACHER", "CLASS", "STUDENT_GROUP") and c.get("shortName"):
+                            su.append({"name": c.get("shortName"), "longname": c.get("longName") or c.get("shortName")})
+                            break
+                    if su:
+                        break
+            start, ende = g["duration"]["start"], g["duration"]["end"]
+            eintrag = {
+                "id": "-".join(str(i) for i in g.get("ids") or []) + "-" + (g.get("type") or ""),
+                "date": int(start[:10].replace("-", "")),
+                "startTime": int(start[11:13]) * 100 + int(start[14:16]),
+                "endTime": int(ende[11:13]) * 100 + int(ende[14:16]),
+                "su": su, "ro": ro, "te": te,
+            }
+            status, typ_e = g.get("status"), g.get("type")
+            if status == "CANCELLED":
+                eintrag["code"] = "cancelled"
+            elif status in ("CHANGED", "ADDITIONAL") or typ_e == "ADDITIONAL_PERIOD":
+                eintrag["code"] = "irregular"
+            if typ_e == "EXAM":
+                eintrag["pruefung"] = True
+            if typ_e == "EVENT":
+                eintrag["event"] = True
+            texte = [g.get("lessonInfo"), g.get("lessonText"), g.get("substitutionText"), g.get("name")]
+            texte += [t if isinstance(t, str) else (t or {}).get("text") for t in g.get("texts") or []]
+            texte = [t.strip() for t in texte if isinstance(t, str) and t.strip()]
+            if g.get("substitutionText"):
+                eintrag["substText"] = g["substitutionText"].strip()
+            if texte:
+                eintrag["info"] = " | ".join(dict.fromkeys(texte))
+            ergebnis.append(eintrag)
+    return ergebnis
+
+
+def person_ueber_rest(token, person_typ, person_id):
+    """Ressource für den REST-Stundenplan: Schüler selbst oder (Eltern-Account) das Kind."""
+    if person_typ == 12:
+        return "STUDENT", schueler_von_eltern()
+    return "STUDENT", person_id
+
+
 def untis_datum(d):
     return int(d.strftime("%Y%m%d"))
 
@@ -150,32 +222,45 @@ def main():
     except RpcFehler as f:
         sys.exit(str(f))
     person_id, person_typ = auth["personId"], auth["personType"]
-    if person_typ == 12:
-        person_id, person_typ = schueler_von_eltern(), 5
 
     heute = dt.date.today()
     von = heute - dt.timedelta(days=TAGE_ZURUECK)
     bis = heute + dt.timedelta(days=TAGE_VOR)
+
+    stunden = None
     try:
-        stunden = rpc("getTimetable", {"options": {
-            "element": {"id": person_id, "type": person_typ},
-            "startDate": untis_datum(von),
-            "endDate": untis_datum(bis),
-            "showInfo": True, "showSubstText": True, "showLsText": True,
-            "subjectFields": ["name", "longname"],
-            "roomFields": ["name"],
-            "teacherFields": ["name"],
-            "klasseFields": ["name"],
-        }})
-    except RpcFehler as f:
-        print(f"{f} - versuche Web-Ansicht")
-        stunden = wochen_daten(person_id, person_typ, von, bis)
+        token = rest("api/token/new")
+        typ, rid = person_ueber_rest(token, person_typ, person_id)
+        stunden = rest_stundenplan(token, typ, rid, von, bis)
+        if stunden is not None:
+            print(f"Neuer Stundenplan: {len(stunden)} Einträge")
+            person_id = rid
+    except Exception as f:
+        print(f"Neuer Stundenplan nicht möglich: {f}")
+
+    if stunden is None:
+        if person_typ == 12:
+            person_id, person_typ = schueler_von_eltern(), 5
+        try:
+            stunden = rpc("getTimetable", {"options": {
+                "element": {"id": person_id, "type": person_typ},
+                "startDate": untis_datum(von),
+                "endDate": untis_datum(bis),
+                "showInfo": True, "showSubstText": True, "showLsText": True,
+                "subjectFields": ["name", "longname"],
+                "roomFields": ["name"],
+                "teacherFields": ["name"],
+                "klasseFields": ["name"],
+            }})
+        except RpcFehler as f:
+            print(f"{f} - versuche Web-Ansicht")
+            stunden = wochen_daten(person_id, person_typ, von, bis)
     try:
         rpc("logout", {})
     except Exception:
         pass
 
-    pruefungen = klassenarbeiten(person_id, von, bis)
+    pruefungen = [] if any(x.get("pruefung") for x in stunden) else klassenarbeiten(person_id, von, bis)
     for s in stunden:
         if s.get("lstype") == "ex":
             s["pruefung"] = True
@@ -197,7 +282,7 @@ def main():
     schreibe(os.path.join(ordner, "ausfall.ics"), KALENDERNAME.replace("Stundenplan", "Ausfall"), ausfall)
     schreibe(os.path.join(ordner, "klassenarbeiten.ics"), KALENDERNAME.replace("Stundenplan", "Klassenarbeiten"), arbeiten)
     print(f"{len(stunden)} Termine, davon {sum(1 for x in ausfall if x == 'BEGIN:VEVENT')} Ausfall/Vertretung "
-          f"und {len(pruefungen) + sum(1 for x in stunden if x.get('lstype') == 'ex')} Klassenarbeiten")
+          f"und {sum(1 for x in stunden if x.get('pruefung'))} Klassenarbeiten")
 
 
 def klassenarbeiten(person_id, von, bis):
@@ -239,6 +324,8 @@ def vevent(s, jetzt):
         titel, farbe = f"🚨📝 KLASSENARBEIT: {fach}", "gold"
     elif code == "cancelled":
         titel, farbe = f"❌ ENTFÄLLT: {fach}", "red"
+    elif s.get("event"):
+        titel, farbe = f"📅 {fach}", "purple"
     elif code == "irregular" or s.get("substText"):
         titel, farbe = f"🔄 Vertretung: {fach}", "orange"
     if raum:
