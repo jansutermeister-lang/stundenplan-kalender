@@ -24,14 +24,44 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Stundenplan holen
+
+      - name: Stundenplan Jan
+        continue-on-error: true
         env:
           UNTIS_SERVER: fts.webuntis.com
           UNTIS_SCHULE: fts
           UNTIS_BENUTZER: ${{ secrets.UNTIS_BENUTZER }}
           UNTIS_PASSWORT: ${{ secrets.UNTIS_PASSWORT }}
           AUSGABE: public/${{ secrets.GEHEIMER_ORDNER }}/stundenplan.ics
+          KALENDERNAME: Stundenplan Jan
         run: python untis_to_ics.py
+
+      - name: Stundenplan Nick
+        continue-on-error: true
+        env:
+          UNTIS_SERVER: zds-koenigsfeld.webuntis.com
+          UNTIS_SCHULE: zds-koenigsfeld
+          UNTIS_BENUTZER: ${{ secrets.UNTIS_BENUTZER_NICK }}
+          UNTIS_PASSWORT: ${{ secrets.UNTIS_PASSWORT_NICK }}
+          AUSGABE: public/${{ secrets.GEHEIMER_ORDNER_NICK }}/stundenplan.ics
+          KALENDERNAME: Stundenplan Nick
+        run: |
+          if [ -z "$UNTIS_BENUTZER" ] || [ -z "$UNTIS_PASSWORT" ]; then echo "Nick noch nicht eingerichtet"; exit 0; fi
+          python untis_to_ics.py
+
+      - name: Stundenplan Ella
+        continue-on-error: true
+        env:
+          UNTIS_SERVER: zds-koenigsfeld.webuntis.com
+          UNTIS_SCHULE: zds-koenigsfeld
+          UNTIS_BENUTZER: ${{ secrets.UNTIS_BENUTZER_ELLA }}
+          UNTIS_PASSWORT: ${{ secrets.UNTIS_PASSWORT_ELLA }}
+          AUSGABE: public/${{ secrets.GEHEIMER_ORDNER_ELLA }}/stundenplan.ics
+          KALENDERNAME: Stundenplan Ella
+        run: |
+          if [ -z "$UNTIS_BENUTZER" ] || [ -z "$UNTIS_PASSWORT" ]; then echo "Ella noch nicht eingerichtet"; exit 0; fi
+          python untis_to_ics.py
+
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
         with:
