@@ -175,52 +175,108 @@ def main():
     except Exception:
         pass
 
+    pruefungen = klassenarbeiten(person_id, von, bis)
+    for s in stunden:
+        if s.get("lstype") == "ex":
+            s["pruefung"] = True
+    stunden = stunden + pruefungen
+
     jetzt = ics_zeit(dt.datetime.now(dt.timezone.utc))
+    alle, ausfall, arbeiten = [], [], []
+    for s in sorted(stunden, key=lambda x: (x["date"], x["startTime"])):
+        termin = vevent(s, jetzt)
+        alle += termin
+        if s.get("code") in ("cancelled", "irregular") or s.get("substText"):
+            ausfall += termin
+        if s.get("pruefung"):
+            arbeiten += termin
+
+    ordner = os.path.dirname(AUSGABE) or "."
+    os.makedirs(ordner, exist_ok=True)
+    schreibe(AUSGABE, KALENDERNAME, alle)
+    schreibe(os.path.join(ordner, "ausfall.ics"), KALENDERNAME.replace("Stundenplan", "Ausfall"), ausfall)
+    schreibe(os.path.join(ordner, "klassenarbeiten.ics"), KALENDERNAME.replace("Stundenplan", "Klassenarbeiten"), arbeiten)
+    print(f"{len(stunden)} Termine, davon {sum(1 for x in ausfall if x == 'BEGIN:VEVENT')} Ausfall/Vertretung "
+          f"und {len(pruefungen) + sum(1 for x in stunden if x.get('lstype') == 'ex')} Klassenarbeiten")
+
+
+def klassenarbeiten(person_id, von, bis):
+    """Klassenarbeiten/Tests über die Web-Schnittstelle holen; wenn die Schule das nicht freigibt: leer."""
+    try:
+        d = rest("api/exams", params={"studentId": person_id, "klasseId": -1,
+                                      "startDate": untis_datum(von), "endDate": untis_datum(bis),
+                                      "withGrades": "false"})
+        liste = (d.get("data") or {}).get("exams") or []
+    except Exception as f:
+        print(f"Klassenarbeiten nicht abrufbar: {f}")
+        return []
+    ergebnis = []
+    for e in liste:
+        try:
+            fach = e.get("subject") or ""
+            art = e.get("examType") or "Klassenarbeit"
+            ergebnis.append({
+                "id": f"ex{e.get('id')}", "date": e["examDate"], "startTime": e["startTime"], "endTime": e["endTime"],
+                "su": [{"name": fach, "longname": fach}] if fach else [],
+                "ro": [{"name": r} for r in (e.get("rooms") or []) if isinstance(r, str)],
+                "te": [{"name": t} for t in (e.get("teachers") or []) if isinstance(t, str)],
+                "info": " ".join(x for x in (art, e.get("name") or "", e.get("text") or "") if x).strip(),
+                "pruefung": True, "lstext": art,
+            })
+        except (KeyError, TypeError):
+            continue
+    return ergebnis
+
+
+def vevent(s, jetzt):
+    fach = namen(s.get("su", []), "longname") or namen(s.get("su", [])) or s.get("lstext") or "Termin"
+    kurz = namen(s.get("su", [])) or fach
+    raum = namen(s.get("ro", []))
+    lehrer = namen(s.get("te", []))
+    code = s.get("code", "")
+    titel, farbe = fach, None
+    if s.get("pruefung"):
+        titel, farbe = f"📝 KLASSENARBEIT: {fach}", "gold"
+    elif code == "cancelled":
+        titel, farbe = f"❌ ENTFÄLLT: {fach}", "red"
+    elif code == "irregular" or s.get("substText"):
+        titel, farbe = f"🔄 Vertretung: {fach}", "orange"
+    if raum:
+        titel += f" ({raum})"
+    info = []
+    if lehrer:
+        info.append(f"Lehrer: {lehrer}")
+    for feld in ("substText", "info", "lstext"):
+        if s.get(feld) and s[feld] not in info:
+            info.append(s[feld])
+    uid = hashlib.sha1(f"{s.get('id')}-{s['date']}-{s['startTime']}-{kurz}".encode()).hexdigest()
+    zeilen = [
+        "BEGIN:VEVENT", f"UID:{uid}@stundenplan", f"DTSTAMP:{jetzt}",
+        f"DTSTART:{ics_zeit(zeit(s['date'], s['startTime']))}",
+        f"DTEND:{ics_zeit(zeit(s['date'], s['endTime']))}",
+        f"SUMMARY:{esc(titel)}",
+    ]
+    if farbe:
+        zeilen.append(f"COLOR:{farbe}")
+    if raum:
+        zeilen.append(f"LOCATION:{esc(raum)}")
+    if info:
+        zeilen.append(f"DESCRIPTION:{esc(chr(10).join(info))}")
+    if code == "cancelled":
+        zeilen += ["STATUS:CANCELLED", "TRANSP:TRANSPARENT"]
+    zeilen.append("END:VEVENT")
+    return zeilen
+
+
+def schreibe(pfad, name, termine):
     zeilen = [
         "BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//stundenplan-kalender//DE",
         "CALSCALE:GREGORIAN", "METHOD:PUBLISH",
-        f"X-WR-CALNAME:{KALENDERNAME}", "X-WR-TIMEZONE:Europe/Berlin",
+        f"X-WR-CALNAME:{name}", "X-WR-TIMEZONE:Europe/Berlin",
         "REFRESH-INTERVAL;VALUE=DURATION:PT30M", "X-PUBLISHED-TTL:PT30M",
-    ]
-    for s in sorted(stunden, key=lambda x: (x["date"], x["startTime"])):
-        fach = namen(s.get("su", []), "longname") or namen(s.get("su", [])) or s.get("lstext") or "Termin"
-        kurz = namen(s.get("su", [])) or fach
-        raum = namen(s.get("ro", []))
-        lehrer = namen(s.get("te", []))
-        code = s.get("code", "")
-        titel = fach
-        if code == "cancelled":
-            titel = f"❌ ENTFÄLLT: {fach}"
-        elif code == "irregular" or s.get("substText"):
-            titel = f"🔄 Vertretung: {fach}"
-        if raum:
-            titel += f" ({raum})"
-        info = []
-        if lehrer:
-            info.append(f"Lehrer: {lehrer}")
-        for feld in ("substText", "info", "lstext"):
-            if s.get(feld):
-                info.append(s[feld])
-        uid = hashlib.sha1(f"{s.get('id')}-{s['date']}-{s['startTime']}-{kurz}".encode()).hexdigest()
-        zeilen += [
-            "BEGIN:VEVENT", f"UID:{uid}@stundenplan", f"DTSTAMP:{jetzt}",
-            f"DTSTART:{ics_zeit(zeit(s['date'], s['startTime']))}",
-            f"DTEND:{ics_zeit(zeit(s['date'], s['endTime']))}",
-            f"SUMMARY:{esc(titel)}",
-        ]
-        if raum:
-            zeilen.append(f"LOCATION:{esc(raum)}")
-        if info:
-            zeilen.append(f"DESCRIPTION:{esc(chr(10).join(info))}")
-        if code == "cancelled":
-            zeilen += ["STATUS:CANCELLED", "TRANSP:TRANSPARENT"]
-        zeilen.append("END:VEVENT")
-    zeilen.append("END:VCALENDAR")
-
-    os.makedirs(os.path.dirname(AUSGABE) or ".", exist_ok=True)
-    with open(AUSGABE, "w", encoding="utf-8", newline="") as f:
+    ] + termine + ["END:VCALENDAR"]
+    with open(pfad, "w", encoding="utf-8", newline="") as f:
         f.write("\r\n".join(zeilen) + "\r\n")
-    print(f"{len(stunden)} Stunden geschrieben nach {AUSGABE}")
 
 
 if __name__ == "__main__":
